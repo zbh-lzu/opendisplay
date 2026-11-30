@@ -614,6 +614,12 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     }
     private var hevcEncoderFailedStorage = false
 
+    /// Rebuilds of an encoder that rejects every frame, and whether the last
+    /// one already told the user. On `queue`: incremented by
+    /// `handlePersistentFailure`, cleared by the first frame that goes out.
+    private var encoderRebuilds = 0
+    private var encoderUnavailableReported = false
+
     /// A session can be created and then reject every frame, which leaves the
     /// receiver black. For HEVC that is recoverable: after a run of failures
     /// with no success, switch this sender to H.264 and rebuild the stream
@@ -623,12 +629,28 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         // A stream that has moved on to another encoder starts its own count.
         guard failing === encoder else { return }
         pipelineLock.lock()
-        let giveUp = failing.configuration.codec == VideoStreamConfiguration.hevcCodec
+        let switchedToH264 = failing.configuration.codec == VideoStreamConfiguration.hevcCodec
             && !hevcEncoderFailedStorage
-        if giveUp { hevcEncoderFailedStorage = true }
+        if switchedToH264 { hevcEncoderFailedStorage = true }
         pipelineLock.unlock()
-        guard giveUp else { return }
-        Log.info("HEVC encoder failed \(VideoEncoder.persistentFailureThreshold) frames in a row; switching to H.264")
+        if switchedToH264 {
+            Log.info("HEVC encoder failed \(VideoEncoder.persistentFailureThreshold) frames in a row; switching to H.264")
+        } else {
+            // There is nothing below H.264 to switch to, and an encoder that
+            // rejects every frame does not come back by itself: -12915/-12907
+            // mean VideoToolbox handed us a session it cannot use. Rebuild it.
+            // Bounded: when fresh sessions fail too, say so rather than leave a
+            // black receiver that only a relaunch clears.
+            guard encoderRebuilds < 3 else {
+                guard !encoderUnavailableReported else { return }
+                encoderUnavailableReported = true
+                Log.info("video encoder unavailable after \(encoderRebuilds) rebuilds — asking the user to reconnect")
+                Task { await status("Video encoder unavailable — disconnect and reconnect OpenDisplay") }
+                return
+            }
+            encoderRebuilds += 1
+            Log.info("encoder failed \(VideoEncoder.persistentFailureThreshold) frames in a row; rebuilding the encoder (attempt \(encoderRebuilds))")
+        }
         guard let info = lastHello else { return }
         Task { await self.reconfigure(info) }
     }
@@ -2949,9 +2971,15 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             // `streamConfig` and the first video payload keep a single total
             // order. Frames encoded for a retired capture or connection are
             // dropped; `becomeReady` forces the next admitted frame to be an IDR.
-            guard let self, case .success(let frame) = result,
+            guard let self else { return }
+            // A rejected frame never reached the receiver. If it carried the
+            // forced IDR, ask for one again; the next frame has to produce it.
+            if case .failure = result, forceKeyframe { self.needsKeyframe = true }
+            guard case .success(let frame) = result,
                   self.captureGenerationNow == generation,
                   self.connectionGeneration == deliveryGeneration else { return }
+            self.encoderRebuilds = 0
+            self.encoderUnavailableReported = false
             let capturedAtMs = Int64(frame.submittedAt.timeIntervalSince1970 * 1000)
             let sndMs = Int64(frame.emittedAt.timeIntervalSince1970 * 1000)
             var framed = Data("{\"cap\":\(capturedAtMs),\"snd\":\(sndMs)}".utf8)
@@ -2973,8 +3001,9 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             // Replaced since the guard above: as if there had been no encoder.
             if forceKeyframe { needsKeyframe = true }
         case .failed:
-            // Counted and logged by the encoder.
-            break
+            // Counted and logged by the encoder. VideoToolbox refused the frame
+            // outright, so a forced IDR here has to be asked for again.
+            if forceKeyframe { needsKeyframe = true }
         }
     }
 
