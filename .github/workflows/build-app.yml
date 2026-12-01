@@ -1,0 +1,41 @@
+name: Build app artifact
+
+on:
+  push:
+    branches: [ci/build-app]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate project
+        run: xcodegen generate
+
+      - name: Build Debug sender (unsigned)
+        run: |
+          xcodebuild build \
+            -project OpenSidecar.xcodeproj \
+            -scheme OpenSidecarMac \
+            -configuration Debug \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
+
+      - name: Zip the app
+        run: |
+          cd build/Build/Products/Debug
+          ditto -c -k --sequesterRsrc --keepParent "OpenDisplay Dev.app" "$GITHUB_WORKSPACE/OpenDisplay-Dev.zip"
+          ls -la "$GITHUB_WORKSPACE/OpenDisplay-Dev.zip"
+          xcodebuild -version
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: OpenDisplay-Dev
+          path: OpenDisplay-Dev.zip
+          retention-days: 7
