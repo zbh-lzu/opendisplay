@@ -38,7 +38,31 @@ import CoreMedia
 import Foundation
 import VideoToolbox
 
+#if DEBUG
+/// A broken encoder, for hardware runs: `defaults write <bundle id>
+/// simulateEncoderFailures -string all|first`. `all` rejects every frame of
+/// every session, `first` only of the first one; the sender has to rebuild or
+/// give up on both. Compiled out of release builds.
+enum EncoderFaultInjection {
+    private static let lock = NSLock()
+    private static var sessions = 0
+
+    /// Called once per encoder: decides whether this session rejects every frame.
+    static func rejectsEveryFrame() -> Bool {
+        guard let mode = UserDefaults.standard.string(forKey: "simulateEncoderFailures") else { return false }
+        lock.lock()
+        defer { lock.unlock() }
+        sessions += 1
+        return mode == "all" || (mode == "first" && sessions == 1)
+    }
+}
+#endif
+
 final class VideoEncoder {
+
+    #if DEBUG
+    private let rejectsEveryFrame = EncoderFaultInjection.rejectsEveryFrame()
+    #endif
 
     /// One encoded frame, ready for the wire.
     struct EncodedFrame {
@@ -303,6 +327,15 @@ final class VideoEncoder {
             state.nextFrameID &+= 1
             state.pending[id] = PendingFrame(completion: completion, holdsSlot: true)
             state.inFlight += 1
+            #if DEBUG
+            if rejectsEveryFrame {
+                // What an exhausted VideoToolbox hands back: the frame is
+                // answered by the return value, as if the session refused it.
+                _ = state.settle(id)
+                followUps = state.noteFailure(kVTVideoEncoderNotAvailableNowErr, kind: .submit)
+                return .failed(kVTVideoEncoderNotAvailableNowErr)
+            }
+            #endif
             let queue = outputQueue
             let submittedAt = Date()
             let submittedUptime = ProcessInfo.processInfo.systemUptime
