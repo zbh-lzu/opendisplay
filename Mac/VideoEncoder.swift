@@ -40,20 +40,35 @@ import VideoToolbox
 
 #if DEBUG
 /// A broken encoder, for hardware runs: `defaults write <bundle id>
-/// simulateEncoderFailures -string all|first`. `all` rejects every frame of
-/// every session, `first` only of the first one; the sender has to rebuild or
-/// give up on both. Compiled out of release builds.
+/// simulateEncoderFailures -string h264|h264-all|all`. `h264` breaks the first
+/// HEVC session (the live HEVC→H.264 fallback) and then the first H.264 one, so
+/// the sender has to rebuild; `h264-all` keeps breaking every H.264 session, so
+/// it has to give up; `all` breaks every session of either codec. Compiled out
+/// of release builds.
 enum EncoderFaultInjection {
     private static let lock = NSLock()
-    private static var sessions = 0
+    private static var hevcSessions = 0
+    private static var h264Sessions = 0
 
     /// Called once per encoder: decides whether this session rejects every frame.
-    static func rejectsEveryFrame() -> Bool {
+    static func rejects(codec: String) -> Bool {
         guard let mode = UserDefaults.standard.string(forKey: "simulateEncoderFailures") else { return false }
         lock.lock()
         defer { lock.unlock() }
-        sessions += 1
-        return mode == "all" || (mode == "first" && sessions == 1)
+        guard codec != VideoStreamConfiguration.hevcCodec else {
+            hevcSessions += 1
+            switch mode {
+            case "all": return true
+            case "h264", "h264-all": return hevcSessions == 1
+            default: return false
+            }
+        }
+        h264Sessions += 1
+        switch mode {
+        case "all", "h264-all": return true
+        case "h264": return h264Sessions == 1
+        default: return false
+        }
     }
 }
 #endif
@@ -61,7 +76,7 @@ enum EncoderFaultInjection {
 final class VideoEncoder {
 
     #if DEBUG
-    private let rejectsEveryFrame = EncoderFaultInjection.rejectsEveryFrame()
+    private var rejectsEveryFrame: Bool?
     #endif
 
     /// One encoded frame, ready for the wire.
@@ -328,7 +343,10 @@ final class VideoEncoder {
             state.pending[id] = PendingFrame(completion: completion, holdsSlot: true)
             state.inFlight += 1
             #if DEBUG
-            if rejectsEveryFrame {
+            if rejectsEveryFrame == nil {
+                rejectsEveryFrame = EncoderFaultInjection.rejects(codec: configuration.codec)
+            }
+            if rejectsEveryFrame == true {
                 // What an exhausted VideoToolbox hands back: the frame is
                 // answered by the return value, as if the session refused it.
                 _ = state.settle(id)
